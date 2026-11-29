@@ -32,6 +32,7 @@ from neps.space.neps_spaces.parameters import (
     Operation,
     PipelineSpace,
     Resample,
+    Repeated,
 )
 from neps.state import BudgetInfo, Trial
 from neps.state.pipeline_eval import UserResultDict
@@ -57,6 +58,7 @@ __all__ = [
     "Operation",
     "PipelineSpace",
     "Resample",
+    "Repeated",
     "SampledConfig",
     "SearchSpace",
     "Trial",

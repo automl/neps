@@ -2127,6 +2127,8 @@ def neps_bayesian_optimization(  # noqa: C901, PLR0912
     surrogate: Literal["krr", "gp"] = "krr",
     hp_tuning: Literal["none", "loo_cv", "mll", "mll_noise_only"] = "none",
     tunable_params: dict[str, tuple[float, float]] | None = None,
+    ignore_fidelity: False | Literal["highest_fidelity"] = False,
+
 
 ) -> BayesianOptimization:
     """Initialise the BO loop.
@@ -2164,6 +2166,8 @@ def neps_bayesian_optimization(  # noqa: C901, PLR0912
         tunable_params: Hyperparameter name -> (low, high) bounds for the
             kernel hyperparameters. Ignored if the kernel_fn carries its own
             `tunable_params` attribute.
+        ignore_fidelity: Whether to ignore the fidelity parameter when sampling.
+            If set to `"highest_fidelity"`, it will always sample at the highest_fidelity
     Raises:
         ValueError: if initial_design_size < 1
     """
@@ -2191,6 +2195,7 @@ def neps_bayesian_optimization(  # noqa: C901, PLR0912
         surrogate=surrogate,
         hp_tuning=hp_tuning,
         tunable_params=tunable_params,
+        ignore_fidelity=ignore_fidelity
     )
 
 

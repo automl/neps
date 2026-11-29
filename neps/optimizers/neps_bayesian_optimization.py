@@ -4,6 +4,7 @@ import copy
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import random
 from typing import TYPE_CHECKING, Any, Literal, Callable
 
 import numpy as np
@@ -16,9 +17,10 @@ from neps.optimizers.models.neps_gp import KernelSurrogateModel
 from neps.optimizers.models.neps_gp import _hamming_kernel
 from neps.optimizers.optimizer import ImportedConfig, SampledConfig
 from neps.optimizers.utils.util import _get_max_trial_id
-from neps.space.neps_spaces.parameters import PipelineSpace
+from neps.space.neps_spaces.parameters import PipelineSpace, Float, Integer
 from neps.space.neps_spaces.sampling import RandomSampler
 from neps.space.neps_spaces.neps_space import _prepare_sampled_configs, resolve
+
 
 if TYPE_CHECKING:
     from neps.state import BudgetInfo, Trial
@@ -133,6 +135,7 @@ class NepsBayesianOptimization:
         surrogate: Literal["krr", "gp"] = "krr",
         hp_tuning: Literal["none", "loo_cv", "mll", "mll_noise_only"] = "none",
         tunable_params: dict[str, tuple[float, float]] | None = None,
+        ignore_fidelity: False | Literal["highest_fidelity"] = False,
     ) -> None:
         self._pipeline = space
         self.n_initial_design = n_initial_design
@@ -146,11 +149,15 @@ class NepsBayesianOptimization:
         self.surrogate = surrogate
         self.hp_tuning = hp_tuning
         self.tunable_params = tunable_params
-
-        # BO ignores the fidelity and always evaluates at max fidelity (same
-        # as classic `bayesian_optimization(ignore_fidelity=True)`). Pin the
-        # fidelity via environment values so `resolve` does not fail on
-        # spaces with a Fidelity attribute.
+        self.ignore_fidelity = ignore_fidelity
+        # BO is incompatible with fidelities. If ignore_fidelity is set to "highest fidelity",
+        # it always evaluates at max fidelity.
+        fidelity_attrs = self._pipeline.fidelity_attrs
+        if fidelity_attrs and not ignore_fidelity:
+            raise ValueError(
+                "Bayesian Optimization does not support fidelities by default. Consider"
+                " using a different optimizer or setting `ignore_fidelity=highest_fidelity`."
+            )
         self._max_fidelity_env = {
             fid_name: fid_obj.upper
             for fid_name, fid_obj in space.fidelity_attrs.items()
