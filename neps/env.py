@@ -35,6 +35,11 @@ def yaml_or_json(e: str) -> Literal["yaml", "json"]:
     raise ValueError(f"Expected 'yaml' or 'json', got '{e}'.")
 
 
+def as_bool(e: str) -> bool:
+    """Parse a boolean environment variable."""
+    return e.lower() in ("1", "true", "yes", "y", "on")
+
+
 LINUX_FILELOCK_FUNCTION = get_env(
     "NEPS_LINUX_FILELOCK_FUNCTION",
     parse=str,
@@ -114,4 +119,12 @@ CONFIG_SERIALIZE_FORMAT: Literal["yaml", "json"] = get_env(  # type: ignore
     "NEPS_CONFIG_SERIALIZE_FORMAT",
     parse=yaml_or_json,
     default="yaml",
+)
+# Whether reading a run directory may deserialize a legacy/operation-based pickle
+# (`*.pkl`). Off by default so that opening an untrusted directory never executes
+# code; set to 1/true to opt in, or migrate the directory with `python -m neps.migrate`.
+TRUST_PICKLE: bool = get_env(
+    "NEPS_TRUST_PICKLE",
+    parse=as_bool,
+    default=False,
 )

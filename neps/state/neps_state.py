@@ -10,7 +10,7 @@ For an actual instantiation of this object, see
 
 from __future__ import annotations
 
-import io
+import json
 import logging
 import pickle
 import time
@@ -29,8 +29,26 @@ from neps.env import (
     TRIAL_CACHE_MAX_UPDATES_BEFORE_CONSOLIDATION,
     TRIAL_FILELOCK_POLL,
     TRIAL_FILELOCK_TIMEOUT,
+    TRUST_PICKLE,
 )
 from neps.exceptions import NePSError, TrialAlreadyExistsError, TrialNotFoundError
+from neps.state._safe_pickle import (
+    PickleDisallowedError,
+    UnsafePickleError,
+    allowlist_load,
+    safe_load,
+)
+from neps.state._serialize import (
+    is_json_serializable_space,
+    optimizer_state_from_dict,
+    optimizer_state_to_dict,
+    pipeline_space_from_dict,
+    pipeline_space_to_dict,
+    spaces_equivalent,
+    trial_from_dict,
+    trial_to_dict,
+    verify_space_roundtrip,
+)
 from neps.state.err_dump import ErrDump
 from neps.state.filebased import (
     FileLocker,
@@ -69,6 +87,106 @@ N_UNSAFE_RETRIES = 10
 CONFIG_PREFIX_LEN = len("config_")
 
 
+# State is stored as JSON; a legacy `.pkl` is read via the allowlist loader and can
+# be converted with `python -m neps.migrate`. See `neps/state/_serialize.py`.
+_PICKLE_REFUSED_HINT = (
+    " It is not in the safe allowlist (it may be an operation-based space, from a"
+    " different library version, or untrusted). Pass trust_pickle=True or set"
+    " NEPS_TRUST_PICKLE=1 to load it with the weaker denylist, or re-provide the"
+    " pipeline_space in code."
+)
+
+
+def _pickle_reads_allowed(trust_pickle: bool | None) -> bool:  # noqa: FBT001
+    return TRUST_PICKLE if trust_pickle is None else trust_pickle
+
+
+def _read_pickle_file(path: Path, *, trust_pickle: bool | None) -> object:
+    """Read a legacy pickle via the allowlist; fall back to the denylist only
+    when ``trust_pickle`` is set, else raise :class:`PickleDisallowedError`.
+    """
+    try:
+        with path.open("rb") as f:
+            return allowlist_load(f)
+    except UnsafePickleError as e:
+        if not _pickle_reads_allowed(trust_pickle):
+            raise PickleDisallowedError(f"'{path}'." + _PICKLE_REFUSED_HINT) from e
+        with path.open("rb") as f:
+            return safe_load(f)
+
+
+def _load_optimizer_state(
+    run_dir: Path, *, trust_pickle: bool | None = None
+) -> OptimizationState:
+    json_path = run_dir / "optimizer_state.json"
+    if json_path.exists():
+        with json_path.open("r") as f:
+            state = optimizer_state_from_dict(json.load(f))
+    else:
+        state = _read_pickle_file(
+            run_dir / "optimizer_state.pkl", trust_pickle=trust_pickle
+        )
+    assert isinstance(state, OptimizationState)
+    return state
+
+
+def _dump_optimizer_state(run_dir: Path, state: OptimizationState) -> None:
+    with atomic_write(run_dir / "optimizer_state.json", "w") as f:
+        json.dump(optimizer_state_to_dict(state), f)
+
+
+def _read_pipeline_space(
+    run_dir: Path, *, tolerant: bool = False, trust_pickle: bool | None = None
+) -> SearchSpace | PipelineSpace | None:
+    json_path = run_dir / "pipeline_space.json"
+    if json_path.exists():
+        try:
+            with json_path.open("r") as f:
+                return pipeline_space_from_dict(json.load(f))
+        except (json.JSONDecodeError, OSError) as e:
+            if not tolerant:
+                raise
+            logger.debug("Could not load pipeline_space.json (being written?): %s", e)
+            return None
+    pkl_path = run_dir / "pipeline_space.pkl"
+    if pkl_path.exists():
+        try:
+            return _read_pickle_file(pkl_path, trust_pickle=trust_pickle)
+        except PickleDisallowedError:
+            if not tolerant:
+                raise
+            logger.warning(
+                "Refusing to deserialize '%s'.%s", pkl_path, _PICKLE_REFUSED_HINT
+            )
+            return None
+        except (EOFError, pickle.UnpicklingError) as e:
+            if not tolerant:
+                raise
+            logger.debug("Could not load pipeline_space.pkl (being written?): %s", e)
+            return None
+    return None
+
+
+def _write_pipeline_space(
+    run_dir: Path, space: SearchSpace | PipelineSpace
+) -> None:
+    """Write a flat space as JSON, a callable-bearing/legacy space as pickle.
+
+    Only one of the two forms is kept on disk, so a migrated run never leaves a
+    stale pickle behind.
+    """
+    json_path = run_dir / "pipeline_space.json"
+    pkl_path = run_dir / "pipeline_space.pkl"
+    if is_json_serializable_space(space) and verify_space_roundtrip(space):  # type: ignore[arg-type]
+        with atomic_write(json_path, "w") as f:
+            json.dump(pipeline_space_to_dict(space), f)  # type: ignore[arg-type]
+        pkl_path.unlink(missing_ok=True)
+    else:
+        with atomic_write(pkl_path, "wb") as f:
+            pickle.dump(space, f, protocol=pickle.HIGHEST_PROTOCOL)
+        json_path.unlink(missing_ok=True)
+
+
 # TODO: Ergonomics of this class sucks
 @dataclass
 class TrialRepo:
@@ -80,15 +198,23 @@ class TrialRepo:
         there are no race conflicts.
     """
 
-    CACHE_FILE_NAME = ".trial_cache.pkl"
+    CACHE_FILE_NAME = ".trial_cache.jsonl"
     UPDATE_CONSOLIDATION_LIMIT = TRIAL_CACHE_MAX_UPDATES_BEFORE_CONSOLIDATION
 
     directory: Path
+    read_only: bool = field(default=False, compare=False)
     cache_path: Path = field(init=False)
 
     def __post_init__(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.cache_path = self.directory / self.CACHE_FILE_NAME
+
+    def read_trials_from_disk(self) -> dict[str, Trial]:
+        """Read every trial from its per-config directory (no pickle)."""
+        return {
+            trial_id: self.load_trial_from_disk(trial_id)
+            for trial_id in self.list_trial_ids()
+        }
 
     def list_trial_ids(self) -> list[str]:
         """List all the trial ids on disk."""
@@ -98,36 +224,35 @@ class TrialRepo:
             if config_path.name.startswith("config_") and config_path.is_dir()
         ]
 
-    def _read_pkl_and_maybe_consolidate(
+    def _consolidate_line(self, trials: dict[str, Trial]) -> str:
+        return json.dumps(
+            {"snapshot": {tid: trial_to_dict(t) for tid, t in trials.items()}}
+        )
+
+    def _read_cache_and_maybe_consolidate(
         self,
         *,
         consolidate: bool | None = None,
     ) -> dict[str, Trial]:
-        with self.cache_path.open("rb") as f:
-            _bytes = f.read()
-
-        buffer = io.BytesIO(_bytes)
+        # The cache is a JSON-lines append log (no pickle): an optional leading
+        # `{"snapshot": {...}}` full cache, then `{"trial": {...}}` single updates.
         trials: dict[str, Trial] = {}
         updates: list[Trial] = []
-        while True:
-            try:
-                datum = pickle.load(buffer)  # noqa: S301
-
-                # If it's a `dict`, this is the whol trials cache
-                if isinstance(datum, dict):
+        with self.cache_path.open("r") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                datum = json.loads(line)
+                if "snapshot" in datum:
                     assert len(trials) == 0, "Multiple caches present."
-                    trials = datum
-
-                # If it's a `list`, these are multiple updates
-                elif isinstance(datum, list):
-                    updates.extend(datum)
-
-                # Otherwise it's a single update
+                    trials = {
+                        tid: trial_from_dict(td)
+                        for tid, td in datum["snapshot"].items()
+                    }
                 else:
-                    assert isinstance(datum, Trial), "Not a trial."
-                    updates.append(datum)
-            except EOFError:
-                break
+                    assert "trial" in datum, "Not a trial."
+                    updates.append(trial_from_dict(datum["trial"]))
 
         trials.update({trial.id: trial for trial in updates})
         if consolidate is True or (
@@ -138,9 +263,9 @@ class TrialRepo:
                 len(trials),
                 len(updates),
             )
-            pickle_bytes = pickle.dumps(trials, protocol=pickle.HIGHEST_PROTOCOL)
-            with atomic_write(self.cache_path, "wb") as f:
-                f.write(pickle_bytes)
+            with atomic_write(self.cache_path, "w") as f:
+                f.write(self._consolidate_line(trials))
+                f.write("\n")
 
         return trials
 
@@ -165,6 +290,9 @@ class TrialRepo:
 
     def latest(self, *, create_cache_if_missing: bool = True) -> dict[str, Trial]:
         """Get the latest trials from the cache."""
+        if self.read_only:
+            return self.read_trials_from_disk()
+
         if not self.cache_path.exists():
             if not create_cache_if_missing:
                 return {}
@@ -175,13 +303,13 @@ class TrialRepo:
                     trial_id: self.load_trial_from_disk(trial_id)
                     for trial_id in trial_ids
                 }
-                pickle_bytes = pickle.dumps(trials, protocol=pickle.HIGHEST_PROTOCOL)
-                with atomic_write(self.cache_path, "wb") as f:
-                    f.write(pickle_bytes)
+                with atomic_write(self.cache_path, "w") as f:
+                    f.write(self._consolidate_line(trials))
+                    f.write("\n")
 
             return {}
 
-        return self._read_pkl_and_maybe_consolidate()
+        return self._read_cache_and_maybe_consolidate()
 
     def store_new_trial(self, trial: Trial | list[Trial]) -> None:
         """Write a new trial to disk.
@@ -194,9 +322,9 @@ class TrialRepo:
             if config_path.exists():
                 raise TrialAlreadyExistsError(trial.id, config_path)
 
-            bytes_ = pickle.dumps(trial, protocol=pickle.HIGHEST_PROTOCOL)
-            with atomic_write(self.cache_path, "ab") as f:
-                f.write(bytes_)
+            with atomic_write(self.cache_path, "a") as f:
+                f.write(json.dumps({"trial": trial_to_dict(trial)}))
+                f.write("\n")
 
             config_path.mkdir(parents=True, exist_ok=True)
             ReaderWriterTrial.write(
@@ -211,9 +339,10 @@ class TrialRepo:
                     raise TrialAlreadyExistsError(child_trial.id, config_path)
                 config_path.mkdir(parents=True, exist_ok=True)
 
-            bytes_ = pickle.dumps(trial, protocol=pickle.HIGHEST_PROTOCOL)
-            with atomic_write(self.cache_path, "ab") as f:
-                f.write(bytes_)
+            with atomic_write(self.cache_path, "a") as f:
+                for child_trial in trial:
+                    f.write(json.dumps({"trial": trial_to_dict(child_trial)}))
+                    f.write("\n")
 
             for child_trial in trial:
                 ReaderWriterTrial.write(
@@ -236,9 +365,9 @@ class TrialRepo:
                 to be updated.
                 If you don't know, leave `None`, this is a micro-optimization.
         """
-        bytes_ = pickle.dumps(trial, protocol=pickle.HIGHEST_PROTOCOL)
-        with atomic_write(self.cache_path, "ab") as f:
-            f.write(bytes_)
+        with atomic_write(self.cache_path, "a") as f:
+            f.write(json.dumps({"trial": trial_to_dict(trial)}))
+            f.write("\n")
 
         ReaderWriterTrial.write(trial, self.directory / f"config_{trial.id}", hints=hints)
 
@@ -285,8 +414,8 @@ class NePSState:  # noqa: PLW1641
     def __eq__(self, other: object) -> bool:
         """Compare two NePSState objects for equality.
 
-        Pipeline spaces are compared by pickle dumps to handle cases where
-        the class type differs after unpickling but the content is equivalent.
+        Pipeline spaces are compared structurally (see `spaces_equivalent`) to
+        handle cases where the class type differs but the content is equivalent.
         """
         if not isinstance(other, NePSState):
             return NotImplemented
@@ -318,8 +447,7 @@ class NePSState:  # noqa: PLW1641
         if self_space is None or other_space is None:
             return False
 
-        # Compare using pickle dumps - safe and handles all cases
-        return pickle.dumps(self_space) == pickle.dumps(other_space)
+        return spaces_equivalent(self_space, other_space)
 
     def lock_and_set_new_worker_id(self, worker_id: str | None = None) -> str:
         """Acquire the state lock and set a new worker id in the optimizer state.
@@ -334,30 +462,26 @@ class NePSState:  # noqa: PLW1641
                 NePSError: If the worker id already exists.
         """
         with self._optimizer_lock.lock():
-            with self._optimizer_state_path.open("rb") as f:
-                opt_state: OptimizationState = pickle.load(f)  # noqa: S301
-                assert isinstance(opt_state, OptimizationState)
-                worker_id = (
-                    worker_id
-                    if worker_id is not None
-                    else _get_worker_name(
-                        len(opt_state.worker_ids)
-                        if opt_state.worker_ids is not None
-                        else 0
-                    )
+            opt_state = _load_optimizer_state(self.path)
+            worker_id = (
+                worker_id
+                if worker_id is not None
+                else _get_worker_name(
+                    len(opt_state.worker_ids)
+                    if opt_state.worker_ids is not None
+                    else 0
                 )
-                if opt_state.worker_ids and worker_id in opt_state.worker_ids:
-                    raise NePSError(
-                        f"Worker id '{worker_id}' already exists,"
-                        f" reserved worker ids: {opt_state.worker_ids}"
-                    )
-                if opt_state.worker_ids is None:
-                    opt_state.worker_ids = []
+            )
+            if opt_state.worker_ids and worker_id in opt_state.worker_ids:
+                raise NePSError(
+                    f"Worker id '{worker_id}' already exists,"
+                    f" reserved worker ids: {opt_state.worker_ids}"
+                )
+            if opt_state.worker_ids is None:
+                opt_state.worker_ids = []
 
-                opt_state.worker_ids.append(worker_id)
-            bytes_ = pickle.dumps(opt_state, protocol=pickle.HIGHEST_PROTOCOL)
-            with atomic_write(self._optimizer_state_path, "wb") as f:
-                f.write(bytes_)
+            opt_state.worker_ids.append(worker_id)
+            _dump_optimizer_state(self.path, opt_state)
             return worker_id
 
     def lock_and_read_trials(self) -> dict[str, Trial]:
@@ -487,8 +611,7 @@ class NePSState:  # noqa: PLW1641
         Returns:
             The new trial.
         """
-        with self._optimizer_state_path.open("rb") as f:
-            opt_state: OptimizationState = pickle.load(f)  # noqa: S301
+        opt_state = _load_optimizer_state(self.path)
 
         opt_state.seed_snapshot.set_as_global_seed_state()
 
@@ -550,8 +673,7 @@ class NePSState:  # noqa: PLW1641
 
         opt_state.shared_state = shared_state
         opt_state.seed_snapshot.recapture()
-        with self._optimizer_state_path.open("wb") as f:
-            pickle.dump(opt_state, f, protocol=pickle.HIGHEST_PROTOCOL)
+        _dump_optimizer_state(self.path, opt_state)
 
         if n is None:
             assert len(sampled_trials) == 1
@@ -614,35 +736,35 @@ class NePSState:  # noqa: PLW1641
         fidelity = derived.get("fidelity") or {}
         return fidelity.get("name")
 
-    def lock_and_get_search_space(self) -> SearchSpace | PipelineSpace | None:
+    def lock_and_get_search_space(
+        self, *, trust_pickle: bool | None = None
+    ) -> SearchSpace | PipelineSpace | None:
         """Get the pipeline space, with the lock acquired.
+
+        Args:
+            trust_pickle: Allow deserializing a legacy/operation-based
+                `pipeline_space.pkl`. Defaults to the `NEPS_TRUST_PICKLE` env var
+                (off), so an untrusted directory is refused rather than unpickled.
 
         Returns:
             The pipeline space if it was saved to disk, None otherwise.
         """
         with self._optimizer_lock.lock():
-            if not self._pipeline_space_path.exists():
-                return None
-            with self._pipeline_space_path.open("rb") as f:
-                return pickle.load(f)  # noqa: S301
+            return _read_pipeline_space(self.path, trust_pickle=trust_pickle)
 
-    def lock_and_get_optimizer_state(self) -> OptimizationState:
+    def lock_and_get_optimizer_state(
+        self, *, trust_pickle: bool | None = None
+    ) -> OptimizationState:
         """Get the optimizer state."""
-        with self._optimizer_lock.lock():  # noqa: SIM117
-            with self._optimizer_state_path.open("rb") as f:
-                obj = pickle.load(f)  # noqa: S301
-                assert isinstance(obj, OptimizationState)
-                return obj
+        with self._optimizer_lock.lock():
+            return _load_optimizer_state(self.path, trust_pickle=trust_pickle)
 
     def _get_optimizer_state(self) -> OptimizationState:
         """Get optimizer state without acquiring the optimizer lock.
 
         The caller is responsible for holding the optimizer lock.
         """
-        with self._optimizer_state_path.open("rb") as f:
-            obj = pickle.load(f)  # noqa: S301
-            assert isinstance(obj, OptimizationState)
-            return obj
+        return _load_optimizer_state(self.path)
 
     def lock_and_update_global_budgets(
         self,
@@ -678,12 +800,7 @@ class NePSState:  # noqa: PLW1641
                     total_fidelities_to_spend
                 )
 
-            with atomic_write(self._optimizer_state_path, "wb") as f:
-                pickle.dump(
-                    optimizer_state,
-                    f,
-                    protocol=pickle.HIGHEST_PROTOCOL,
-                )
+            _dump_optimizer_state(self.path, optimizer_state)
 
     def lock_and_get_global_budgets(
         self,
@@ -865,6 +982,7 @@ class NePSState:  # noqa: PLW1641
         optimizer_info: OptimizerInfo | None = None,
         optimizer_state: OptimizationState | None = None,
         pipeline_space: SearchSpace | PipelineSpace | None = None,
+        trust_pickle: bool | None = None,
     ) -> NePSState:
         """Create a new NePSState in a directory or load the existing one
         if it already exists, depending on the argument.
@@ -889,6 +1007,9 @@ class NePSState:  # noqa: PLW1641
             optimizer_state: The optimizer state to use.
             pipeline_space: The pipeline space to save. Optional - if provided, it will be
                 saved to disk and validated on subsequent loads.
+            trust_pickle: Allow deserializing a legacy/operation-based ``*.pkl`` from
+                the directory. Defaults to the ``NEPS_TRUST_PICKLE`` env var (off), so
+                an untrusted directory is refused rather than unpickled.
 
         Returns:
             The NePSState.
@@ -913,8 +1034,10 @@ class NePSState:  # noqa: PLW1641
         config_dir.mkdir(parents=True, exist_ok=True)
 
         optimizer_info_path = path / "optimizer_info.yaml"
-        optimizer_state_path = path / "optimizer_state.pkl"
-        pipeline_space_path = path / "pipeline_space.pkl"
+        # Nominal paths for the dataclass fields; the actual files (and legacy
+        # `.pkl` fallbacks) are resolved from `path` by the state-file helpers.
+        optimizer_state_path = path / "optimizer_state.json"
+        pipeline_space_path = path / "pipeline_space.json"
         shared_errors_path = path / "shared_errors.jsonl"
 
         # We have to do one bit of sanity checking to ensure that the optimzier
@@ -948,67 +1071,44 @@ class NePSState:  # noqa: PLW1641
                         serialize(existing_info, path=optimizer_info_path)
                     except Exception as e:  # noqa: BLE001
                         logger.debug(f"Could not backfill the fidelity name: {e}")
-            with optimizer_state_path.open("rb") as f:
-                optimizer_state = pickle.load(f)  # noqa: S301
+            try:
+                optimizer_state = _load_optimizer_state(path, trust_pickle=trust_pickle)
+            except UnsafePickleError:
+                if not load_only:
+                    raise
+                logger.warning(
+                    "Refused to load a potentially unsafe legacy optimizer state;"
+                    " continuing without it (read-only). The run directory may be"
+                    " untrusted or corrupted."
+                )
+                optimizer_state = None  # type: ignore[assignment]
 
             # Load and validate pipeline space if it exists
-            if pipeline_space_path.exists():
-                try:
-                    with pipeline_space_path.open("rb") as f:
-                        existing_space = pickle.load(f)  # noqa: S301
-                except (EOFError, pickle.UnpicklingError) as e:
-                    # File exists but is empty or corrupted (race condition during write)
-                    # Treat as if file doesn't exist yet
-                    logger.debug(
-                        f"Could not load pipeline_space.pkl (possibly being written): {e}"
+            existing_space = _read_pipeline_space(
+                path, tolerant=True, trust_pickle=trust_pickle
+            )
+            if existing_space is not None:
+                if (
+                    not load_only
+                    and pipeline_space is not None
+                    and not spaces_equivalent(existing_space, pipeline_space)
+                ):
+                    raise NePSError(
+                        "The pipeline space on disk does not match the one provided."
+                        f"\nPipeline space is saved at: {path}\n\nTo continue this run:"
+                        " either omit the pipeline_space parameter or use"
+                        " neps.load_pipeline_space() to load the existing one.\n\nTo"
+                        " start a new run with different parameters, use a different"
+                        " root_directory or set overwrite_root_directory=True."
                     )
-                    existing_space = None
-                else:
-                    if not load_only and pipeline_space is not None:
-                        # Compare semantic attributes instead of raw pickle bytes
-                        # This allows trivial changes like renaming the space class
-                        from neps.space.neps_spaces.parameters import PipelineSpace as PS
-
-                        if isinstance(existing_space, PS) and isinstance(
-                            pipeline_space, PS
-                        ):
-                            # Compare the actual parameter definitions
-                            if pickle.dumps(existing_space.get_attrs()) != pickle.dumps(
-                                pipeline_space.get_attrs()
-                            ):
-                                raise NePSError(
-                                    "The pipeline space parameters on disk do not match"
-                                    " those provided.\nPipeline space is saved at:"
-                                    f" {pipeline_space_path}\n\nTo continue this run:"
-                                    " either omit the pipeline_space parameter or use"
-                                    " neps.load_pipeline_space() to load the existing"
-                                    " one.\n\nTo start a new run with different"
-                                    " parameters, use a different root_directory or set"
-                                    " overwrite_root_directory=True."
-                                )
-                        elif pickle.dumps(existing_space) != pickle.dumps(pipeline_space):
-                            # Fallback for non-PipelineSpace objects (SearchSpace)
-                            raise NePSError(
-                                "The pipeline space on disk does not match the one"
-                                " provided.\nPipeline space is saved at:"
-                                f" {pipeline_space_path}\n\nTo continue this run: either"
-                                " omit the pipeline_space parameter or use"
-                                " neps.load_pipeline_space() to load the existing"
-                                " one.\n\nTo start a new run with a different pipeline"
-                                " space, use a different root_directory or set"
-                                " overwrite_root_directory=True."
-                            )
-                    pipeline_space = existing_space
+                pipeline_space = existing_space
             elif pipeline_space is None and not load_only:
-                # No pipeline space on disk and none provided for a new/continued run
-                # This is fine for backward compatibility (old runs) but log info
+                # No pipeline space on disk and none provided for a new/continued run.
+                # Fine for backward compatibility (old runs) but worth noting.
                 logger.info(
                     "No pipeline space provided and none found on disk. "
                     "This is fine for backward compatibility but consider providing one."
                 )
-            elif pipeline_space is None:
-                # load_only=True and no pipeline space on disk - fine for backward compat
-                pass
 
             optimizer_info = existing_info
             error_dump = ReaderWriterErrDump.read(shared_errors_path)
@@ -1017,35 +1117,20 @@ class NePSState:  # noqa: PLW1641
             assert optimizer_state is not None
 
             serialize(optimizer_info, path=optimizer_info_path)
-            with optimizer_state_path.open("wb") as f:
-                pickle.dump(optimizer_state, f, protocol=pickle.HIGHEST_PROTOCOL)
+            _dump_optimizer_state(path, optimizer_state)
 
-            # Save pipeline space if provided
+            # Save pipeline space if provided. Flat spaces are stored as JSON;
+            # callable-bearing spaces fall back to a hardened pickle. The in-memory
+            # `pipeline_space` is kept as-is (structural equality is reconstruction
+            # invariant, so no read-back is needed).
             if pipeline_space is not None:
-                with atomic_write(pipeline_space_path, "wb") as f:
-                    pickle.dump(pipeline_space, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-                # Reload the pipeline space from disk so that the instance
-                # returned by `create_or_load` matches the on-disk representation
-                # (this ensures equality checks that compare pickled bytes
-                # behave consistently between subsequent loads).
-                try:
-                    with pipeline_space_path.open("rb") as f:
-                        pipeline_space = pickle.load(f)  # noqa: S301
-                except (EOFError, pickle.UnpicklingError, OSError) as e:
-                    # If reloading fails for expected reasons (corrupt write,
-                    # incomplete file due to race, or IO error) log a warning
-                    # and fall back to the original in-memory `pipeline_space`
-                    # so we don't break creation. We explicitly catch a
-                    # restricted set of exceptions to avoid swallowing
-                    # unexpected errors.
-                    logger.warning("Reloading pipeline_space after write failed: %s", e)
+                _write_pipeline_space(path, pipeline_space)
 
             error_dump = ErrDump([])
 
         return NePSState(
             path=path,
-            _trial_repo=TrialRepo(config_dir),
+            _trial_repo=TrialRepo(config_dir, read_only=load_only),
             # Locks,
             _trial_lock=FileLocker(
                 lock_path=path / ".configs.lock",

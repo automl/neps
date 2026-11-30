@@ -146,7 +146,9 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
                 This parameter is **required** for the first run but **optional** when
                 continuing an existing optimization. If not provided, NePS will
-                automatically load the pipeline space from `root_directory/pipeline_space.pkl`.
+                automatically load the pipeline space from `root_directory`
+                (`pipeline_space.json`, or `pipeline_space.pkl` for legacy or
+                operation-based spaces).
 
                 When provided for a continuing run, NePS will validate that it matches
                 the one saved on disk to prevent inconsistencies.
@@ -270,7 +272,7 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
             If not provided, a `worker_id` will be automatically generated using the pattern:
             `worker_<N>`, where `<N>` is a unique integer for each worker and increments with each new worker.
             A list of all workers created so far is stored in
-            `root_directory/optimizer_state.pkl` under the attribute `worker_ids`.
+            `root_directory/optimizer_state.json` under the attribute `worker_ids`.
 
             ??? tip "Why specify a `worker_id`?"
                 Specifying a `worker_id` is useful for tracking which worker performed specific tasks
@@ -771,8 +773,8 @@ def create_config(  # noqa: C901
     Args:
         pipeline_space: The pipeline space to create a configuration for.
             If None, will attempt to load from
-            `root_directory/pipeline_space.pkl` if `root_directory` is
-            provided.
+            `root_directory` (`pipeline_space.json`, or `pipeline_space.pkl`
+            for legacy/operation-based spaces) if `root_directory` is provided.
         root_directory: The root directory to load the pipeline space from
             if `pipeline_space` is None.
 
@@ -810,16 +812,15 @@ def create_config(  # noqa: C901
                 )
 
             # Validate provided pipeline_space matches loaded one
-            import pickle
+            from neps.state._serialize import spaces_equivalent
 
-            if pickle.dumps(loaded_space) != pickle.dumps(pipeline_space):
+            if not spaces_equivalent(loaded_space, pipeline_space):
                 raise ValueError(
                     "The pipeline_space provided does not match the one saved on"
-                    " disk.\nPipeline space location:"
-                    f" {Path(root_directory) / 'pipeline_space.pkl'}\nPlease either:\n"
-                    "  1. Don't provide pipeline_space (it will be loaded automatically),"
-                    " or\n  2. Provide the same pipeline_space that was used in"
-                    " neps.run()"
+                    f" disk.\nPipeline space location: {Path(root_directory)}\nPlease"
+                    " either:\n  1. Don't provide pipeline_space (it will be loaded"
+                    " automatically), or\n  2. Provide the same pipeline_space that was"
+                    " used in neps.run()"
                 )
     elif pipeline_space is None:
         raise ValueError(
@@ -850,6 +851,8 @@ def load_config(  # noqa: C901, PLR0912, PLR0915
     config: dict[str, Any] | None = None,
     config_path: Path | str | None = None,
     config_id: str | None = None,
+    *,
+    trust_pickle: bool = False,
 ) -> dict[str, Any]:
     """Load a configuration from a neps config file.
 
@@ -859,6 +862,9 @@ def load_config(  # noqa: C901, PLR0912, PLR0915
         config: Optional configuration dictionary to return directly.
         config_path: Path to the neps config file.
         config_id: Optional config id to load, when only giving results folder.
+        trust_pickle: Allow auto-loading the space from a legacy/operation-based
+            `pipeline_space.pkl`. Off by default so an untrusted directory is not
+            unpickled; pass the space explicitly or migrate the directory instead.
 
     Returns:
         The loaded configuration as a dictionary.
@@ -896,8 +902,12 @@ def load_config(  # noqa: C901, PLR0912, PLR0915
                     # It's the root directory itself
                     root_dir = Path(str_path_temp)
 
-                state = NePSState.create_or_load(path=root_dir, load_only=True)
-                pipeline_space = state.lock_and_get_search_space()
+                state = NePSState.create_or_load(
+                    path=root_dir, load_only=True, trust_pickle=trust_pickle
+                )
+                pipeline_space = state.lock_and_get_search_space(
+                    trust_pickle=trust_pickle
+                )
 
                 if pipeline_space is None:
                     raise ValueError(
@@ -929,21 +939,22 @@ def load_config(  # noqa: C901, PLR0912, PLR0915
                     # It's the root directory itself
                     root_dir = Path(str_path_temp)
 
-                state = NePSState.create_or_load(path=root_dir, load_only=True)
-                disk_space = state.lock_and_get_search_space()
+                state = NePSState.create_or_load(
+                    path=root_dir, load_only=True, trust_pickle=trust_pickle
+                )
+                disk_space = state.lock_and_get_search_space(trust_pickle=trust_pickle)
 
                 if disk_space is not None:
                     # Validate that provided space matches disk space
-                    import pickle
+                    from neps.state._serialize import spaces_equivalent
 
-                    if pickle.dumps(disk_space) != pickle.dumps(pipeline_space):
+                    if not spaces_equivalent(disk_space, pipeline_space):
                         raise NePSError(
                             "The pipeline_space provided does not match the one saved on"
-                            " disk.\\nPipeline space location:"
-                            f" {root_dir / 'pipeline_space.pkl'}\\nPlease either:\\n  1."
-                            " Don't provide pipeline_space (it will be loaded"
-                            " automatically), or\\n  2. Provide the same pipeline_space"
-                            " that was used in neps.run()"
+                            f" disk.\\nPipeline space location: {root_dir}\\nPlease"
+                            " either:\\n  1. Don't provide pipeline_space (it will be"
+                            " loaded automatically), or\\n  2. Provide the same"
+                            " pipeline_space that was used in neps.run()"
                         )
             except NePSError:
                 raise
@@ -1044,6 +1055,8 @@ def load_config(  # noqa: C901, PLR0912, PLR0915
 
 def load_pipeline_space(
     root_directory: str | Path,
+    *,
+    trust_pickle: bool = False,
 ) -> PipelineSpace | SearchSpace:
     """Load the pipeline space from a neps run directory.
 
@@ -1054,6 +1067,11 @@ def load_pipeline_space(
     Args:
         root_directory: Path to the neps results directory (the same path
             that was passed to neps.run()).
+        trust_pickle: Allow loading a legacy or operation-based
+            `pipeline_space.pkl` by deserializing it. This is off by default so
+            that loading an untrusted directory never executes code; only enable
+            it for directories you trust, or convert the directory first with
+            `python -m neps.migrate <dir>`.
 
     Returns:
         The pipeline space that was used in the neps run.
@@ -1061,6 +1079,8 @@ def load_pipeline_space(
     Raises:
         FileNotFoundError: If no neps state is found at the given path.
         ValueError: If no pipeline space was saved in the neps run.
+        PickleDisallowedError: If the space is only available as a pickle and
+            `trust_pickle` is not set.
 
     Example:
         ```python
@@ -1080,14 +1100,16 @@ def load_pipeline_space(
     root_directory = Path(root_directory)
 
     try:
-        state = NePSState.create_or_load(path=root_directory, load_only=True)
-        pipeline_space = state.lock_and_get_search_space()
+        state = NePSState.create_or_load(
+            path=root_directory, load_only=True, trust_pickle=trust_pickle
+        )
+        pipeline_space = state.lock_and_get_search_space(trust_pickle=trust_pickle)
 
         if pipeline_space is None:
             raise ValueError(
                 f"No pipeline space was saved in the neps run at: {root_directory}\n"
                 "This can happen if the run was created before pipeline space "
-                "persistence was added, or if the pipeline_space.pkl file was deleted."
+                "persistence was added, or if the saved pipeline space file was deleted."
             )
 
         return pipeline_space

@@ -149,11 +149,12 @@ def test_pipeline_space_written_and_reloaded(tmp_path: Path) -> None:
     neps_state2 = NePSState.create_or_load(path=new_path, load_only=True)
     assert neps_state == neps_state2
 
-    # And their pipeline spaces must serialize to the same bytes
-    import pickle
+    # And their pipeline spaces must be structurally equivalent (the reloaded one
+    # is reconstructed from JSON, so compare by structure, not pickle bytes).
+    from neps.state._serialize import spaces_equivalent
 
-    assert pickle.dumps(neps_state._pipeline_space) == pickle.dumps(
-        neps_state2._pipeline_space
+    assert spaces_equivalent(
+        neps_state._pipeline_space, neps_state2._pipeline_space
     )
 
 

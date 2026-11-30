@@ -273,6 +273,7 @@ ignore = [
   "T201",   # print() is intentional for IOSampler user interaction
   "RET508", # else after break is needed for error messages
 ]
+"neps/migrate.py" = ["T201"]  # print() is the CLI output of `python -m neps.migrate`
 # TODO
 "neps/optimizers/**.py" = [
   "D", # Documentation of everything
