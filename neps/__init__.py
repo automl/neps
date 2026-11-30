@@ -17,6 +17,7 @@ from neps.api import (
     run,
     save_pipeline_results,
 )
+from neps.migrate import migrate_results_directory
 from neps.optimizers import algorithms
 from neps.optimizers.ask_and_tell import AskAndTell
 from neps.optimizers.optimizer import SampledConfig
@@ -76,6 +77,7 @@ __all__ = [
     "load_config",
     "load_optimizer_info",
     "load_pipeline_space",
+    "migrate_results_directory",
     "plot",
     "run",
     "save_pipeline_results",

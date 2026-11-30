@@ -61,8 +61,9 @@ def test_search_space_saved_and_loaded_pipeline_space(tmp_path: Path) -> None:
         pipeline_space=pipeline_space,
     )
 
-    # Verify pipeline_space.pkl exists
-    assert (root_dir / "pipeline_space.pkl").exists()
+    # A flat PipelineSpace is stored pickle-free as JSON (no pickle_space.pkl).
+    assert (root_dir / "pipeline_space.json").exists()
+    assert not (root_dir / "pipeline_space.pkl").exists()
 
     # Load state and verify search space
     state2 = NePSState.create_or_load(path=root_dir, load_only=True)
@@ -100,8 +101,9 @@ def test_search_space_saved_and_loaded_search_space(tmp_path: Path) -> None:
         pipeline_space=search_space,
     )
 
-    # Verify pipeline_space.pkl exists
-    assert (root_dir / "pipeline_space.pkl").exists()
+    # A classic SearchSpace of basic HPO params is stored pickle-free as JSON.
+    assert (root_dir / "pipeline_space.json").exists()
+    assert not (root_dir / "pipeline_space.pkl").exists()
 
     # Load state and verify search space
     state2 = NePSState.create_or_load(path=root_dir, load_only=True)
