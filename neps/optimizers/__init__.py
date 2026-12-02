@@ -4,7 +4,7 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any, Concatenate, Literal
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, TypeAlias
 
 from neps.optimizers.algorithms import (
     CustomOptimizer,
@@ -21,6 +21,20 @@ if TYPE_CHECKING:
     from neps.space.neps_spaces.parameters import PipelineSpace
 
 logger = logging.getLogger(__name__)
+
+# Optimizer factories may support either search space during the PipelineSpace transition.
+OptimizerFactory: TypeAlias = (
+    Callable[Concatenate["SearchSpace", ...], AskFunction]
+    | Callable[Concatenate["PipelineSpace", ...], AskFunction]
+)
+OptimizerSpec: TypeAlias = (
+    OptimizerChoice
+    | Literal["auto"]
+    | Mapping[str, Any]
+    | OptimizerFactory
+    | tuple[OptimizerChoice | OptimizerFactory, Mapping[str, Any]]
+    | CustomOptimizer
+)
 
 
 def _yaml_safe(value: Any) -> Any:
@@ -106,16 +120,7 @@ def _load_optimizer_from_string(
 
 
 def load_optimizer(
-    optimizer: (
-        OptimizerChoice
-        | Mapping[str, Any]
-        | tuple[OptimizerChoice, Mapping[str, Any]]
-        | Callable[Concatenate[SearchSpace, ...], AskFunction]  # Hack, while we transit
-        | Callable[Concatenate[PipelineSpace, ...], AskFunction]  # from SearchSpace to
-        | Callable[Concatenate[SearchSpace | PipelineSpace, ...], AskFunction]  # Pipeline
-        | CustomOptimizer
-        | Literal["auto"]
-    ),
+    optimizer: OptimizerSpec,
     space: SearchSpace | PipelineSpace,
 ) -> tuple[AskFunction, OptimizerInfo]:
     match optimizer:
@@ -123,13 +128,12 @@ def load_optimizer(
         case str():
             return _load_optimizer_from_string(optimizer, space)
 
-        # Predefined string with kwargs
-        case (opt, kwargs) if isinstance(opt, str):
-            return _load_optimizer_from_string(opt, space, optimizer_kwargs=kwargs)  # type: ignore
+        # Named optimizer with kwargs, given as a tuple or mapping
+        case (str() as name, options) | {"name": name, **options}:
+            return _load_optimizer_from_string(name, space, optimizer_kwargs=options)  # type: ignore
 
-        # Mapping with a name
-        case {"name": name, **_kwargs}:
-            return _load_optimizer_from_string(name, space, optimizer_kwargs=_kwargs)  # type: ignore
+        case (factory, kwargs) if callable(factory) and isinstance(kwargs, Mapping):
+            return load_optimizer(partial(factory, **kwargs), space)
 
         # Provided optimizer initializer
         case _ if callable(optimizer):
