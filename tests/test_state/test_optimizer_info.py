@@ -14,7 +14,7 @@ import pytest
 import neps
 from neps import algorithms
 from neps.exceptions import NePSError
-from neps.optimizers import OptimizerInfo, load_optimizer
+from neps.optimizers import OptimizerInfo, OptimizerSpec, load_optimizer
 from neps.space import HPOFloat, HPOInteger, SearchSpace
 from neps.space.neps_spaces.parameters import Float, IntegerFidelity, PipelineSpace
 from neps.state import BudgetInfo, NePSState, OptimizationState, SeedSnapshot
@@ -60,6 +60,36 @@ def test_partial_records_defaults(space: SearchSpace) -> None:
     _, from_partial = load_optimizer(partial(algorithms.hyperband, eta=4), space)  # type: ignore
     _, from_string = load_optimizer(("hyperband", {"eta": 4}), space)
     assert from_partial == from_string
+
+
+@pytest.mark.parametrize(
+    "optimizer",
+    [
+        ("random_search", {"ignore_fidelity": True}),
+        (algorithms.random_search, {"ignore_fidelity": True}),
+    ],
+    ids=["name", "callable"],
+)
+def test_run_accepts_optimizer_with_kwargs(
+    tmp_path: Path, optimizer: OptimizerSpec
+) -> None:
+    class _PipelineSpace(PipelineSpace):
+        x = Float(0, 1)
+        epochs = IntegerFidelity(1, 27)
+
+    root = tmp_path / "run"
+    neps.run(
+        evaluate_pipeline=lambda x, epochs: x + epochs,
+        pipeline_space=_PipelineSpace(),
+        optimizer=optimizer,
+        root_directory=root,
+        worker_evaluations_to_spend=1,
+    )
+
+    info = neps.load_optimizer_info(root)
+    assert info["name"] == "random_search"
+    assert info["info"]["ignore_fidelity"] is True
+    assert isinstance(neps.load_pipeline_space(root), SearchSpace)
 
 
 def test_partial_positional_and_var_keyword_args_are_recorded(

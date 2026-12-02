@@ -9,7 +9,7 @@ import dataclasses
 import functools
 from collections.abc import Callable, Generator, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any, Concatenate, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import neps
 from neps.optimizers import algorithms, optimizer
@@ -37,6 +37,7 @@ from neps.space.neps_spaces.sampling import (
 from neps.space.parsing import convert_mapping
 
 if TYPE_CHECKING:
+    from neps.optimizers import OptimizerSpec
     from neps.space import SearchSpace
     from neps.state.pipeline_eval import EvaluatePipelineReturn
 
@@ -1343,22 +1344,7 @@ def _get_classic_and_neps_algorithms_functions() -> list[Callable]:
 
 
 def check_neps_space_compatibility(
-    optimizer_to_check: (
-        algorithms.OptimizerChoice
-        | Mapping[str, Any]
-        | tuple[algorithms.OptimizerChoice, Mapping[str, Any]]
-        | Callable[
-            Concatenate[SearchSpace, ...], optimizer.AskFunction
-        ]  # Hack, while we transit
-        | Callable[
-            Concatenate[PipelineSpace, ...], optimizer.AskFunction
-        ]  # from SearchSpace to
-        | Callable[
-            Concatenate[SearchSpace | PipelineSpace, ...], optimizer.AskFunction
-        ]  # Pipeline
-        | algorithms.CustomOptimizer
-        | Literal["auto"]
-    ) = "auto",
+    optimizer_to_check: OptimizerSpec = "auto",
 ) -> Literal["neps", "classic", "both"]:
     """Check if the given optimizer is compatible with a NePS space.
     This function checks if the optimizer is a NePS-specific algorithm,
@@ -1375,49 +1361,23 @@ def check_neps_space_compatibility(
             - "classic" if the optimizer is a classic algorithm,
             - "both" if the optimizer is a combination of both.
     """
-    inner_optimizer = None
-    if isinstance(optimizer_to_check, partial):
-        inner_optimizer = optimizer_to_check.func
-        while isinstance(inner_optimizer, partial):
-            inner_optimizer = inner_optimizer.func
+    if isinstance(optimizer_to_check, tuple):
+        optimizer_to_check = optimizer_to_check[0]
+    while isinstance(optimizer_to_check, partial):
+        optimizer_to_check = optimizer_to_check.func
 
-    only_classic_algorithm = (
-        optimizer_to_check in _get_only_classic_algorithms_functions()
-        or (
-            inner_optimizer
-            and inner_optimizer in _get_only_classic_algorithms_functions()
-        )
-        or (
-            optimizer_to_check[0] in ONLY_CLASSIC_ALGORITHMS_NAMES
-            if isinstance(optimizer_to_check, tuple)
-            else False
-        )
-        or (
-            optimizer_to_check in ONLY_CLASSIC_ALGORITHMS_NAMES
-            if isinstance(optimizer_to_check, str)
-            else False
-        )
-    )
-    if only_classic_algorithm:
+    if optimizer_to_check in _get_only_classic_algorithms_functions() or (
+        isinstance(optimizer_to_check, str)
+        and optimizer_to_check in ONLY_CLASSIC_ALGORITHMS_NAMES
+    ):
         return "classic"
-    neps_and_classic_algorithm = (
+    if (
         optimizer_to_check in _get_classic_and_neps_algorithms_functions()
-        or (
-            inner_optimizer
-            and inner_optimizer in _get_classic_and_neps_algorithms_functions()
-        )
         or optimizer_to_check == "auto"
         or (
-            optimizer_to_check[0] in CLASSIC_AND_NEPS_ALGORITHMS_NAMES
-            if isinstance(optimizer_to_check, tuple)
-            else False
+            isinstance(optimizer_to_check, str)
+            and optimizer_to_check in CLASSIC_AND_NEPS_ALGORITHMS_NAMES
         )
-        or (
-            optimizer_to_check in CLASSIC_AND_NEPS_ALGORITHMS_NAMES
-            if isinstance(optimizer_to_check, str)
-            else False
-        )
-    )
-    if neps_and_classic_algorithm:
+    ):
         return "both"
     return "neps"

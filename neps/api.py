@@ -7,12 +7,12 @@ import shutil
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, Literal
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from neps.normalization import _normalize_imported_config
-from neps.optimizers import AskFunction, OptimizerChoice, OptimizerInfo, load_optimizer
+from neps.optimizers import OptimizerInfo, load_optimizer
 from neps.optimizers.algorithms import PredefinedOptimizers
 from neps.runtime import _launch_runtime, _save_results
 from neps.space.neps_spaces.neps_space import (
@@ -34,7 +34,7 @@ from neps.validation import _validate_imported_config, _validate_imported_result
 if TYPE_CHECKING:
     from ConfigSpace import ConfigurationSpace
 
-    from neps.optimizers.algorithms import CustomOptimizer
+    from neps.optimizers import OptimizerSpec
     from neps.space import SearchSpace
     from neps.state.pipeline_eval import EvaluatePipelineReturn, UserResultDict
 
@@ -60,16 +60,7 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
     sample_batch_size: int | None = None,
     worker_id: str | None = None,
     live_plots: bool = False,
-    optimizer: (
-        OptimizerChoice
-        | Mapping[str, Any]
-        | tuple[OptimizerChoice, Mapping[str, Any]]
-        | Callable[Concatenate[SearchSpace, ...], AskFunction]  # Hack, while we transit
-        | Callable[Concatenate[PipelineSpace, ...], AskFunction]  # from SearchSpace to
-        | Callable[Concatenate[SearchSpace | PipelineSpace, ...], AskFunction]  # Pipeline
-        | CustomOptimizer
-        | Literal["auto"]
-    ) = "auto",
+    optimizer: OptimizerSpec = "auto",
 ) -> None:
     """Run the optimization.
 
@@ -291,7 +282,8 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
                 See the [optimizers documentation](../../reference/search_algorithms/landing_page_algo.md) for a list of available optimizers.
 
-            With any optimizer choice, you also may provide some additional parameters to the optimizers.
+            To pass keyword arguments, pair the optimizer name or callable with a mapping,
+            for example `(neps.algorithms.random_search, {"ignore_fidelity": True})`.
             We do not recommend this unless you are familiar with the optimizer you are using. You
             may also specify an optimizer as a dictionary for supporting reading in serialized yaml
             formats:
@@ -610,16 +602,7 @@ def import_trials(  # noqa: C901
     root_directory: Path | str,
     pipeline_space: SearchSpace | dict | PipelineSpace | None = None,
     overwrite_root_directory: bool = False,  # noqa: FBT001, FBT002
-    optimizer: (
-        OptimizerChoice
-        | Mapping[str, Any]
-        | tuple[OptimizerChoice, Mapping[str, Any]]
-        | Callable[Concatenate[SearchSpace, ...], AskFunction]  # Hack, while we transit
-        | Callable[Concatenate[PipelineSpace, ...], AskFunction]  # from SearchSpace to
-        | Callable[Concatenate[SearchSpace | PipelineSpace, ...], AskFunction]  # Pipeline
-        | CustomOptimizer
-        | Literal["auto"]
-    ) = "auto",
+    optimizer: OptimizerSpec = "auto",
 ) -> None:
     """Import externally evaluated trials into the optimization state.
 
