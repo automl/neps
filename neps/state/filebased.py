@@ -18,7 +18,7 @@ import portalocker as pl
 from neps.env import CONFIG_SERIALIZE_FORMAT, ENV_VARS_USED
 from neps.state.err_dump import ErrDump
 from neps.state.trial import Trial
-from neps.utils.files import deserialize, serialize
+from neps.utils.files import atomic_write, deserialize, serialize
 
 logger = logging.getLogger(__name__)
 K = TypeVar("K")
@@ -152,8 +152,8 @@ class ReaderWriterErrDump:
     @classmethod
     def write(cls, err_dump: ErrDump, path: Path) -> None:
         """Write an error dump to a file."""
-        with path.open("w") as f:
-            lines = [json.dumps(asdict(trial_err)) for trial_err in err_dump.errs]
+        lines = [json.dumps(asdict(trial_err)) for trial_err in err_dump.errs]
+        with atomic_write(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
 
 

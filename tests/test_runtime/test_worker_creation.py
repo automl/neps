@@ -12,8 +12,11 @@ from neps.runtime import (
     DefaultWorker,
     OnErrorPossibilities,
     WorkerSettings,
+    _set_global_trial,
+    is_in_progress_trial_set,
 )
 from neps.state import NePSState, OptimizationState, SeedSnapshot
+from neps.state.trial import Trial
 
 
 @pytest.fixture
@@ -91,3 +94,27 @@ def test_create_worker_auto_id(neps_state: NePSState) -> None:
 
     assert worker.worker_id == "worker_0"
     assert neps_state.lock_and_get_optimizer_state().worker_ids == [worker.worker_id]
+
+
+def test_set_global_trial_cleared_on_base_exception() -> None:
+    # Regression: _set_global_trial had no try/finally, so a
+    # KeyboardInterrupt during evaluation leaked the global trial and
+    # every subsequent trial in the process raised "already set".
+    trial = Trial(
+        config={"x": 1},
+        metadata=Trial.MetaData(
+            id="1",
+            location=".",
+            state=Trial.State.EVALUATING,
+            previous_trial_id=None,
+            previous_trial_location=None,
+            sampling_worker_id="w0",
+            time_sampled=0.0,
+        ),
+        report=None,
+    )
+    with _set_global_trial(trial):
+        assert is_in_progress_trial_set()
+        with pytest.raises(KeyboardInterrupt):
+            raise KeyboardInterrupt
+    assert not is_in_progress_trial_set()

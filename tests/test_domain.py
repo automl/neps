@@ -324,3 +324,28 @@ def test_log_base_casting_with_different_bases() -> None:
 
     # all values should remain the same (same original domain just different base)
     torch.testing.assert_close(y, x, check_dtype=False, atol=1e-5, rtol=1e-5)
+
+
+def test_log_integer_cardinality_is_true_value_count() -> None:
+    # Regression: cardinality used to be the number of log exponent
+    # levels (8 for 1..1000), making most integers unreachable.
+    assert Domain.integer(1, 1000, log=True).cardinality == 1000
+    assert Domain.integer(1, 10, log=True).cardinality == 10
+    assert Domain.integer(1, 100, log=True, log_base=10).cardinality == 100
+
+
+def test_log_integer_all_values_reachable_and_roundtrip() -> None:
+    domain = Domain.integer(1, 1000, log=True)
+    reachable = {int(v) for v in domain.from_unit(torch.linspace(0, 1, 20001)).tolist()}
+    assert reachable == set(range(1, 1001))
+
+    for value in (1, 2, 3, 7, 19, 52, 139, 373, 999, 1000):
+        roundtripped = domain.from_unit(domain.to_unit(T(float(value)))).item()
+        assert int(roundtripped) == value
+
+
+def test_log_integer_with_explicit_bins_still_quantizes() -> None:
+    domain = Domain.integer(1, 1000, log=True, bins=4)
+    assert domain.cardinality == 4
+    reachable = {int(v) for v in domain.from_unit(torch.linspace(0, 1, 101)).tolist()}
+    assert reachable == {1, 10, 100, 1000}

@@ -392,3 +392,27 @@ def test_space_string_representation():
     assert "BasicSpace" in str_repr
     assert "added_param = " in str_repr
     assert "y = " not in str_repr  # Should be removed
+
+
+def test_get_attrs_includes_inherited_parameters() -> None:
+    # Regression: get_attrs() only looked at vars(type(self)), silently
+    # dropping parameters defined on a base PipelineSpace subclass.
+    class BaseSpace(PipelineSpace):
+        inherited = Integer(lower=1, upper=10)
+        overridden = Float(lower=0.0, upper=1.0)
+
+    class ChildSpace(BaseSpace):
+        own = Float(lower=0.0, upper=5.0)
+        overridden = Float(lower=0.0, upper=2.0)
+
+    attrs = ChildSpace().get_attrs()
+    assert set(attrs) == {"inherited", "own", "overridden"}
+    assert attrs["overridden"].upper == 2.0  # subclass definition wins
+    assert "fidelity_attrs" not in attrs
+
+
+def test_get_attrs_instance_none_disables_parameter() -> None:
+    space = BasicSpace()
+    space.x = None  # type: ignore[assignment]
+    assert "x" not in space.get_attrs()
+    assert "y" in space.get_attrs()

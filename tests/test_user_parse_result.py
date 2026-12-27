@@ -5,7 +5,13 @@ from typing import Any
 import numpy as np
 import pytest
 
-from neps.state.pipeline_eval import EvaluatePipelineReturn, UserResult
+from neps.state.pipeline_eval import (
+    EvaluatePipelineReturn,
+    UserResult,
+    _eval_trial,
+)
+from neps.state.settings import DefaultReportValues
+from neps.state.trial import Trial
 
 
 def d(obj: Any = None, cost: Any = None, lc: Any = None) -> dict:
@@ -229,3 +235,65 @@ def test_user_result_parse_errors(
 ) -> None:
     with pytest.raises(ValueError):
         UserResult.parse(inp, **defaults)
+
+
+def _make_trial() -> Trial:
+    return Trial(
+        config={"x": 1},
+        metadata=Trial.MetaData(
+            id="1",
+            location=".",
+            state=Trial.State.EVALUATING,
+            previous_trial_id=None,
+            previous_trial_location=None,
+            sampling_worker_id="w0",
+            time_sampled=0.0,
+        ),
+        report=None,
+    )
+
+
+def _eval(fn) -> tuple[Trial, Any]:
+    trial = _make_trial()
+    report = _eval_trial(
+        trial=trial,
+        default_report_values=DefaultReportValues(),
+        fn=fn,
+    )
+    return trial, report
+
+
+def test_eval_trial_malformed_result_becomes_crashed_report() -> None:
+    # Regression: parsing used to happen outside the try, so a malformed
+    # return raised out of the worker and stranded the trial EVALUATING.
+    trial, report = _eval(lambda **_kw: {"cost": 1.0})
+    assert report is not None
+    assert report.reported_as == "crashed"
+    assert isinstance(report.err, ValueError)
+    assert trial.metadata.state == Trial.State.CRASHED
+
+
+def test_eval_trial_returned_exception_is_crashed_not_success() -> None:
+    # Regression: a returned exception used to be reported as "success".
+    err = RuntimeError("boom")
+    trial, report = _eval(lambda **_kw: err)
+    assert report is not None
+    assert report.reported_as == "crashed"
+    assert report.err is err
+    assert trial.metadata.state == Trial.State.CRASHED
+
+
+def test_eval_trial_dict_exception_is_crashed_not_success() -> None:
+    err = RuntimeError("boom")
+    trial, report = _eval(lambda **_kw: {"exception": err})
+    assert report is not None
+    assert report.reported_as == "crashed"
+    assert trial.metadata.state == Trial.State.CRASHED
+
+
+def test_eval_trial_valid_result_is_success() -> None:
+    trial, report = _eval(lambda **_kw: 1.5)
+    assert report is not None
+    assert report.reported_as == "success"
+    assert report.objective_to_minimize == 1.5
+    assert trial.metadata.state == Trial.State.SUCCESS

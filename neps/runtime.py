@@ -158,10 +158,13 @@ def _set_global_trial(trial: Trial) -> Iterator[None]:
             "\n\nThis is most likely a bug and should be reported to NePS!"
         )
     _CURRENTLY_RUNNING_TRIAL_IN_PROCESS = trial
-    _set_ddp_env_var(trial.id)
-    yield
-
-    _CURRENTLY_RUNNING_TRIAL_IN_PROCESS = None
+    try:
+        _set_ddp_env_var(trial.id)
+        yield
+    finally:
+        # Must run even on KeyboardInterrupt/BaseException, otherwise the
+        # next trial in this process raises "trial already set".
+        _CURRENTLY_RUNNING_TRIAL_IN_PROCESS = None
 
 
 # NOTE: This class is quite stateful and has been split up quite a bit to make testing
