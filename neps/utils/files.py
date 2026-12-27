@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import io
 import json
 import logging
 import os
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
@@ -26,19 +28,66 @@ except ImportError:
     from yaml import SafeLoader, YamlDumper  # type: ignore
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort fsync of a directory so a rename becomes durable."""
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:  # e.g. Windows does not allow opening directories this way
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 @contextmanager
 def atomic_write(file_path: Path | str, *args: Any, **kwargs: Any) -> Iterator[IO]:
-    """Write to a file atomically.
+    """Write to a file atomically and durably.
 
-    This means that the file will be flushed to disk and explicitly ask the operating
-    systems to sync the contents to disk. This ensures that other processes that read
-    from this file should see the contents immediately.
+    For truncating modes (``w``/``wb``/``x``...) the content is written to a
+    temporary file in the same directory, flushed + fsynced, then published
+    with :func:`os.replace`, so concurrent readers and crashes never observe
+    a truncated destination. Append modes (``a``/``ab``) cannot be replaced
+    atomically and are written in place with fsync; callers needing atomic
+    appends also hold the trial/state file locks, as the trial cache does.
+
+    This also explicitly asks the operating system to sync the contents to
+    disk, so other processes reading the file see the complete contents.
     """
-    with open(file_path, *args, **kwargs) as file_stream:  # noqa: PTH123
-        yield file_stream
-        file_stream.flush()
-        os.fsync(file_stream.fileno())
-        file_stream.close()
+    path = Path(file_path)
+    mode = kwargs.get("mode", args[0] if args else "w")
+    mode_str = mode if isinstance(mode, str) else "w"
+
+    if "a" in mode_str:
+        with path.open(*args, **kwargs) as file_stream:
+            yield file_stream
+            file_stream.flush()
+            os.fsync(file_stream.fileno())
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, *args, **kwargs) as file_stream:
+            yield file_stream
+            file_stream.flush()
+            os.fsync(file_stream.fileno())
+        tmp_path.replace(path)
+        _fsync_dir(path.parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp_path.unlink()
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write text to ``path`` atomically (see :func:`atomic_write`)."""
+    with atomic_write(path, "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 def serializable_format(data: Any) -> Any:  # noqa: PLR0911
@@ -100,7 +149,7 @@ def serialize(
         raise ValueError(f"Unknown format: {file_format}")
 
     _str = buf.getvalue()
-    path.write_text(_str)
+    atomic_write_text(path, _str)
 
 
 def deserialize(

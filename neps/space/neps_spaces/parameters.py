@@ -13,7 +13,7 @@ import logging
 import math
 import random
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import (
     Any,
     Generic,
@@ -389,21 +389,28 @@ class PipelineSpace(Resolvable):
         Returns:
             A mapping of attribute names to their values.
         """
-        attrs = {}
+        attrs: dict[str, Any] = {}
 
-        for attr_name, attr_value in vars(self.__class__).items():
-            if attr_name.startswith("_") or callable(attr_value) or attr_value is None:
-                continue
-            attrs[attr_name] = attr_value
+        def _collect(items: Iterable[tuple[str, Any]]) -> None:
+            for attr_name, attr_value in items:
+                if attr_name.startswith("_") or isinstance(attr_value, property):
+                    continue
+                if attr_value is None:
+                    # Explicit None disables a parameter inherited/defined
+                    # at class level instead of silently keeping it.
+                    attrs.pop(attr_name, None)
+                    continue
+                if callable(attr_value):
+                    continue
+                attrs[attr_name] = attr_value
 
-        for attr_name, attr_value in vars(self).items():
-            if attr_name.startswith("_") or callable(attr_value) or attr_value is None:
-                continue
-            attrs[attr_name] = attr_value
+        # Walk the MRO base-first so subclass definitions override (and
+        # can disable) base ones, instead of dropping inherited params.
+        for klass in reversed(type(self).__mro__):
+            _collect(vars(klass).items())
+        _collect(vars(self).items())
 
-        properties_to_ignore = ("fidelity_attrs",)
-        for property_to_ignore in properties_to_ignore:
-            attrs.pop(property_to_ignore, None)
+        attrs.pop("fidelity_attrs", None)
 
         return attrs
 

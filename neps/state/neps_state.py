@@ -163,25 +163,41 @@ class TrialRepo:
             return all(obj is not None and not np.isnan(obj) for obj in objective)
         return not np.isnan(objective)
 
+    def _rebuild_trials_from_disk(self) -> dict[str, Trial]:
+        """Rebuild the trial cache contents from per-trial directories."""
+        return {
+            trial_id: self.load_trial_from_disk(trial_id)
+            for trial_id in self.list_trial_ids()
+        }
+
+    def _write_trial_cache(self, trials: dict[str, Trial]) -> None:
+        pickle_bytes = pickle.dumps(trials, protocol=pickle.HIGHEST_PROTOCOL)
+        with atomic_write(self.cache_path, "wb") as f:
+            f.write(pickle_bytes)
+
     def latest(self, *, create_cache_if_missing: bool = True) -> dict[str, Trial]:
         """Get the latest trials from the cache."""
         if not self.cache_path.exists():
             if not create_cache_if_missing:
                 return {}
             # If we end up with no cache but there are trials on disk, we need to read in.
-            if any(path.name.startswith("config_") for path in self.directory.iterdir()):
-                trial_ids = self.list_trial_ids()
-                trials = {
-                    trial_id: self.load_trial_from_disk(trial_id)
-                    for trial_id in trial_ids
-                }
-                pickle_bytes = pickle.dumps(trials, protocol=pickle.HIGHEST_PROTOCOL)
-                with atomic_write(self.cache_path, "wb") as f:
-                    f.write(pickle_bytes)
+            trials = self._rebuild_trials_from_disk()
+            if trials:
+                self._write_trial_cache(trials)
+            return trials
 
-            return {}
+        trials = self._read_pkl_and_maybe_consolidate()
+        if trials:
+            return trials
 
-        return self._read_pkl_and_maybe_consolidate()
+        # An existing but empty cache (e.g. truncated by a crash, or left
+        # behind by a removal) must not hide trials that are still on
+        # disk: rebuild from the per-trial directories instead of
+        # reporting that no trials exist.
+        rebuilt = self._rebuild_trials_from_disk()
+        if rebuilt:
+            self._write_trial_cache(rebuilt)
+        return rebuilt
 
     def store_new_trial(self, trial: Trial | list[Trial]) -> None:
         """Write a new trial to disk.
@@ -787,6 +803,39 @@ class NePSState:  # noqa: PLW1641
                 if trial.metadata.state == Trial.State.EVALUATING
             ]
 
+    def _rewrite_trial_cache(
+        self, trials: dict[str, Trial], *, remove_trial_id: str | None = None
+    ) -> None:
+        """Publish ``trials`` (minus ``remove_trial_id``) as the whole cache.
+
+        Caller must hold the trial lock. Replaces the previous behaviour of
+        unlinking the entire cache when a single trial was removed/reset,
+        which forced a full rebuild (and, via `latest()`, could lose trials).
+        """
+        remaining = {
+            tid: trial for tid, trial in trials.items() if tid != remove_trial_id
+        }
+        if remaining:
+            self._trial_repo._write_trial_cache(remaining)
+        elif self._trial_repo.cache_path.exists():
+            self._trial_repo.cache_path.unlink()
+
+    def _drop_shared_errors_for_trial(self, trial_id: str) -> None:
+        """Drop only ``trial_id``'s records from the shared error dump.
+
+        Caller must hold the error lock. Previously removing/resetting one
+        trial deleted the whole shared-errors file, wiping every worker's
+        error history.
+        """
+        if not self._shared_errors_path.exists():
+            return
+        dump = ReaderWriterErrDump.read(self._shared_errors_path)
+        kept = [err for err in dump.errs if err.trial_id != trial_id]
+        if len(kept) != len(dump.errs):
+            new_dump = ErrDump(kept)
+            ReaderWriterErrDump.write(new_dump, self._shared_errors_path)
+            self._shared_errors = new_dump
+
     def lock_and_remove_trial_by_id(self, trial_id: str) -> None:
         """Remove a trial by its id from disk and all associated caches.
 
@@ -806,13 +855,10 @@ class NePSState:  # noqa: PLW1641
                 )
 
             try:
+                trials = self._trial_repo.latest()
                 shutil.rmtree(config_path)
-
-                if self._trial_repo.cache_path.exists():
-                    self._trial_repo.cache_path.unlink()
-
-                if self._shared_errors_path.exists():
-                    self._shared_errors_path.unlink()
+                self._rewrite_trial_cache(trials, remove_trial_id=trial_id)
+                self._drop_shared_errors_for_trial(trial_id)
 
             except Exception as e:
                 raise NePSError(f"Failed to remove trial '{trial_id}': {e}") from e
@@ -847,17 +893,51 @@ class NePSState:  # noqa: PLW1641
 
                 ReaderWriterTrial.write(trial, config_path, hints="metadata")
 
-                if self._trial_repo.cache_path.exists():
-                    self._trial_repo.cache_path.unlink()
-
-                if self._shared_errors_path.exists():
-                    self._shared_errors_path.unlink()
+                trials = self._trial_repo.latest()
+                trials[trial_id] = trial
+                self._rewrite_trial_cache(trials)
+                self._drop_shared_errors_for_trial(trial_id)
 
             except Exception as e:
                 raise NePSError(f"Failed to reset trial '{trial_id}': {e}") from e
 
     @classmethod
-    def create_or_load(  # noqa: C901, PLR0912, PLR0915
+    def create_or_load(
+        cls,
+        path: Path,
+        *,
+        load_only: bool = False,
+        optimizer_info: OptimizerInfo | None = None,
+        optimizer_state: OptimizationState | None = None,
+        pipeline_space: SearchSpace | PipelineSpace | None = None,
+    ) -> NePSState:
+        """Create or load state, serialized across processes by the optimizer lock.
+
+        The existence decision and the initial writes happen under
+        ``.optimizer.lock`` so concurrent first workers cannot both treat
+        a fresh directory as new and interleave/truncate the initial
+        ``optimizer_info.yaml`` / ``optimizer_state.pkl`` writes.
+        """
+        resolved = path.absolute().resolve()
+        if load_only and not (resolved / "optimizer_info.yaml").exists():
+            raise FileNotFoundError(f"No NePSState found at '{resolved}'.")
+        resolved.mkdir(parents=True, exist_ok=True)
+        init_lock = FileLocker(
+            lock_path=resolved / ".optimizer.lock",
+            poll=STATE_FILELOCK_POLL,
+            timeout=STATE_FILELOCK_TIMEOUT,
+        )
+        with init_lock.lock():
+            return cls._create_or_load_unlocked(
+                path,
+                load_only=load_only,
+                optimizer_info=optimizer_info,
+                optimizer_state=optimizer_state,
+                pipeline_space=pipeline_space,
+            )
+
+    @classmethod
+    def _create_or_load_unlocked(  # noqa: C901, PLR0912, PLR0915
         cls,
         path: Path,
         *,
@@ -872,10 +952,10 @@ class NePSState:  # noqa: PLW1641
         !!! warning
 
             We check that the optimizer info in the NePSState on disk matches
-            the one that is passed. However we do not lock this check so it
-            is possible that if two processes try to create a NePSState at the
-            same time, both with different optimizer infos, that one will fail
-            to create the NePSState. This is a limitation of the current design.
+            the one that is passed. The check and the initial writes are
+            serialized across processes by `create_or_load` holding the
+            optimizer lock (see there), so racing creators validate rather
+            than overwrite each other's initial state.
 
             In principal, we could allow multiple optimizers to be run and share
             the same set of trials.
@@ -899,7 +979,10 @@ class NePSState:  # noqa: PLW1641
             FileNotFoundError: If load_only=True and no NePSState exists at the path.
         """
         path = path.absolute().resolve()
-        is_new = not path.exists()
+        # "New" means no state has been published yet. The directory itself
+        # may already exist (created by the init lock holder or a racing
+        # worker between the existence check and the first write).
+        is_new = not (path / "optimizer_info.yaml").exists()
         if load_only:
             if is_new:
                 raise FileNotFoundError(f"No NePSState found at '{path}'.")
@@ -920,11 +1003,10 @@ class NePSState:  # noqa: PLW1641
         # We have to do one bit of sanity checking to ensure that the optimzier
         # info on disk manages the one we have recieved, otherwise we are unsure which
         # optimizer is being used.
-        # NOTE: We assume that we do not have to worry about a race condition
-        # here where we have two different NePSState objects with two different optimizer
-        # infos trying to be created at the same time. This avoids the need to lock to
-        # check the optimizer info. If this assumption changes, then we would have
-        # to first lock before we do this check
+        # NOTE: The caller (`create_or_load`) holds `.optimizer.lock` for
+        # the whole check-and-create sequence, so two workers racing to
+        # create the same run are serialized here: the second one observes
+        # the first one's published optimizer info and validates against it.
         if not is_new:
             existing_info = _deserialize_optimizer_info(optimizer_info_path)
             if not load_only:
@@ -1017,7 +1099,7 @@ class NePSState:  # noqa: PLW1641
             assert optimizer_state is not None
 
             serialize(optimizer_info, path=optimizer_info_path)
-            with optimizer_state_path.open("wb") as f:
+            with atomic_write(optimizer_state_path, "wb") as f:
                 pickle.dump(optimizer_state, f, protocol=pickle.HIGHEST_PROTOCOL)
 
             # Save pipeline space if provided

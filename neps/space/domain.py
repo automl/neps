@@ -122,10 +122,11 @@ class Domain(Generic[V]):
 
         if self.bins:
             cardinality = self.bins
-        elif self.log_bounds is not None and self.round:
-            log_lower, log_upper = self.log_bounds
-            cardinality = round(log_upper - log_lower) + 1
         elif self.round:
+            # True number of distinct integer values, including for log
+            # domains. The previous log-range count (e.g. 8 for 1..1000)
+            # conflated exponent levels with values and made most
+            # integers unreachable under unit-interval quantization.
             cardinality = int(self.upper - self.lower + 1)
         else:
             cardinality = None
@@ -265,7 +266,15 @@ class Domain(Generic[V]):
         elif not dtype.is_floating_point:
             raise ValueError(f"Unit interval only allows floating dtypes, got {dtype}.")
 
-        q = self.cardinality
+        # Log+round domains must not quantize in unit space: uniform
+        # log-space levels round to a sparse subset of integers. Their
+        # true cardinality is kept for consumers (e.g. grid sizing), but
+        # the unit mapping itself stays continuous (exp/log + round).
+        q = (
+            None
+            if self.bins is None and self.log_bounds is not None and self.round
+            else self.cardinality
+        )
         if self.is_unit_float and q is None:
             return x.to(dtype)
 
@@ -304,7 +313,13 @@ class Domain(Generic[V]):
         if self.is_unit_float:
             return x.to(dtype)
 
-        q = self.cardinality
+        # See `to_unit`: no unit-space quantization for log+round domains
+        # (unless explicit `bins` were requested).
+        q = (
+            None
+            if self.bins is None and self.log_bounds is not None and self.round
+            else self.cardinality
+        )
         if q is not None:
             quantization_levels = torch.floor(x * q).clip(0, q - 1)
             x = quantization_levels / (q - 1)

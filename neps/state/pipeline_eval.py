@@ -384,7 +384,16 @@ def _eval_trial(
         user_result = fn(**kwargs, **trial.config)
         if user_result is None:
             return None
-    # Something went wrong in evaluation
+        # Parsing is part of evaluation: a malformed return value must
+        # become a crashed report, not propagate and strand the trial in
+        # EVALUATING (previously this raised out of the worker loop).
+        result = UserResult.parse(
+            user_result,
+            default_cost_value=default_report_values.cost_if_not_provided,
+            default_objective_to_minimize_value=default_report_values.objective_value_on_error,
+            default_learning_curve=default_report_values.learning_curve_if_not_provided,
+        )
+    # Something went wrong in evaluation (including result parsing)
     except Exception as e:
         duration = time.monotonic() - start
         time_end = time.time()
@@ -404,34 +413,58 @@ def _eval_trial(
     else:
         duration = time.monotonic() - start
         time_end = time.time()
-        match user_result:
-            case dict():
-                filtered_data = {
-                    k: v
-                    for k, v in user_result.items()
-                    if k not in ["info_dict", "learning_curve"]
-                }
-                logger.info(f"Successful evaluation of '{trial.id}': {filtered_data}.")
-            case _:  # TODO: Revisit this and check all possible cases
-                logger.info(f"Successful evaluation of '{trial.id}': {user_result}.")
-
-        result = UserResult.parse(
-            user_result,
-            default_cost_value=default_report_values.cost_if_not_provided,
-            default_objective_to_minimize_value=default_report_values.objective_value_on_error,
-            default_learning_curve=default_report_values.learning_curve_if_not_provided,
-        )
-        report = trial.set_complete(
-            report_as="success",
-            objective_to_minimize=result.objective_to_minimize,
-            cost=result.cost,
-            learning_curve=result.learning_curve,
-            err=result.exception,
-            tb=None,
-            extra=result.extra,
-            time_end=time_end,
-            evaluation_duration=duration,
-        )
+        # A returned exception (directly, or via {"exception": ...}) is a
+        # crashed trial, not a success: report it as such with a traceback
+        # so it can never be selected as the best trial.
+        if result.exception is not None:
+            logger.error(f"Error during evaluation of '{trial.id}': {trial.config}.")
+            logger.exception(result.exception)
+            tb = (
+                "".join(
+                    traceback.format_exception(
+                        type(result.exception),
+                        result.exception,
+                        result.exception.__traceback__,
+                    )
+                )
+                if result.exception.__traceback__ is not None
+                else None
+            )
+            report = trial.set_complete(
+                report_as="crashed",
+                objective_to_minimize=default_report_values.objective_value_on_error,
+                cost=default_report_values.cost_value_on_error,
+                learning_curve=default_report_values.learning_curve_on_error,
+                err=result.exception,
+                tb=tb,
+                extra=result.extra,
+                time_end=time_end,
+                evaluation_duration=duration,
+            )
+        else:
+            match user_result:
+                case dict():
+                    filtered_data = {
+                        k: v
+                        for k, v in user_result.items()
+                        if k not in ["info_dict", "learning_curve"]
+                    }
+                    logger.info(
+                        f"Successful evaluation of '{trial.id}': {filtered_data}."
+                    )
+                case _:  # TODO: Revisit this and check all possible cases
+                    logger.info(f"Successful evaluation of '{trial.id}': {user_result}.")
+            report = trial.set_complete(
+                report_as="success",
+                objective_to_minimize=result.objective_to_minimize,
+                cost=result.cost,
+                learning_curve=result.learning_curve,
+                err=None,
+                tb=None,
+                extra=result.extra,
+                time_end=time_end,
+                evaluation_duration=duration,
+            )
 
     return report
 

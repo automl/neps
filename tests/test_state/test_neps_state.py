@@ -29,7 +29,11 @@ from neps.space.neps_spaces.parameters import (
     PipelineSpace,
 )
 from neps.state import BudgetInfo, NePSState, OptimizationState, SeedSnapshot
-from neps.state.trial import Report
+from neps.state.err_dump import ErrDump
+from neps.state.filebased import ReaderWriterErrDump
+from neps.state.neps_state import TrialRepo
+from neps.state.trial import Report, Trial
+from neps.utils.files import atomic_write
 
 
 @case
@@ -382,3 +386,103 @@ def test_get_valid_evaluated_trials(
     assert len(valid_trials) == 1
     assert trial1.id in valid_trials
     assert trial3.id not in valid_trials
+
+
+def _bare_trial(trial_id: str, directory: Path) -> Trial:
+    return Trial(
+        config={"a": 1.0},
+        metadata=Trial.MetaData(
+            id=trial_id,
+            location=str(directory / f"config_{trial_id}"),
+            state=Trial.State.PENDING,
+            previous_trial_id=None,
+            previous_trial_location=None,
+            sampling_worker_id="w0",
+            time_sampled=0.0,
+        ),
+        report=None,
+    )
+
+
+def test_trial_repo_latest_returns_rebuilt_trials(tmp_path: Path) -> None:
+    # Regression: latest() rebuilt trials from disk then returned {}.
+    repo = TrialRepo(tmp_path / "configs")
+    repo.store_new_trial(_bare_trial("1", repo.directory))
+    repo.cache_path.unlink()
+    assert set(repo.latest()) == {"1"}
+
+    # An existing but empty cache must not hide on-disk trials either.
+    repo.cache_path.write_bytes(b"")
+    assert set(repo.latest()) == {"1"}
+
+
+def _bare_state(tmp_path: Path) -> NePSState:
+    class TestSpace(PipelineSpace):
+        a = Float(0, 1)
+
+    return NePSState.create_or_load(
+        path=tmp_path / "neps_state",
+        optimizer_info=OptimizerInfo(name="blah", info={"a": "b"}),
+        optimizer_state=OptimizationState(
+            budget=None, seed_snapshot=SeedSnapshot.new_capture(), shared_state={}
+        ),
+        pipeline_space=TestSpace(),
+    )
+
+
+def test_create_or_load_into_precreated_empty_directory(tmp_path: Path) -> None:
+    # Regression: "new" must mean no published state, not "dir missing"
+    # (the init lock holder / a racing worker may create the dir first).
+    path = tmp_path / "neps_state"
+    path.mkdir(parents=True)
+    state = _bare_state(tmp_path)
+    assert state.path == path.resolve()
+
+
+def test_remove_one_trial_preserves_others_and_errors(tmp_path: Path) -> None:
+    # Regression: removing one trial unlinked the whole trial cache and
+    # the whole shared-errors file.
+    state = _bare_state(tmp_path)
+    repo = state._trial_repo
+    repo.store_new_trial(
+        [_bare_trial("1", repo.directory), _bare_trial("2", repo.directory)]
+    )
+    ReaderWriterErrDump.write(
+        ErrDump(
+            [
+                ErrDump.SerializableTrialError(
+                    trial_id="1", worker_id="w0", err_type="E", err="e1", tb=None
+                ),
+                ErrDump.SerializableTrialError(
+                    trial_id="2", worker_id="w0", err_type="E", err="e2", tb=None
+                ),
+            ]
+        ),
+        state._shared_errors_path,
+    )
+
+    state.lock_and_remove_trial_by_id("1")
+
+    assert set(repo.latest()) == {"2"}
+    remaining = ReaderWriterErrDump.read(state._shared_errors_path)
+    assert [err.trial_id for err in remaining.errs] == ["2"]
+
+
+def test_atomic_write_replaces_and_preserves_on_failure(tmp_path: Path) -> None:
+    path = tmp_path / "state.txt"
+    path.write_text("old")
+    with atomic_write(path, "w", encoding="utf-8") as f:
+        f.write("new")
+    assert path.read_text(encoding="utf-8") == "new"
+
+    def _write_then_raise() -> None:
+        with atomic_write(path, "w", encoding="utf-8") as f:
+            f.write("partial")
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _write_then_raise()
+    # Failed write must not truncate the previously published content,
+    # and must not leave temp files behind.
+    assert path.read_text(encoding="utf-8") == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["state.txt"]
