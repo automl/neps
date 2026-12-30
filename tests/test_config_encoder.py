@@ -1,8 +1,28 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from neps.space import ConfigEncoder, HPOCategorical, HPOFloat, HPOInteger
+
+
+@pytest.mark.parametrize("square_form", [False, True])
+@pytest.mark.parametrize(
+    ("input_dtype", "output_dtype"),
+    [(torch.float32, torch.float64), (torch.float64, torch.float32)],
+)
+def test_config_encoder_pdist_output_dtype(
+    input_dtype: torch.dtype, output_dtype: torch.dtype, square_form: bool
+) -> None:
+    encoder = ConfigEncoder.from_parameters(
+        {"depth": HPOInteger(1, 5), "model": HPOCategorical(["a", "b"])}
+    )
+    x = encoder.encode(
+        [{"depth": 1, "model": "a"}, {"depth": 5, "model": "b"}], dtype=input_dtype
+    )
+    distances = encoder.pdist(x, dtype=output_dtype, square_form=square_form)
+    expected = [[0.0, 2.0], [2.0, 0.0]] if square_form else [2.0]
+    torch.testing.assert_close(distances, torch.tensor(expected, dtype=output_dtype))
 
 
 def test_config_encoder_pdist_calculation() -> None:

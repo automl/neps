@@ -355,6 +355,7 @@ class ConfigEncoder:
         if dists is None:
             raise ValueError("No columns to compute distances on.")
 
+        dists = dists.to(dtype=dtype)
         if not square_form:
             return dists
 
